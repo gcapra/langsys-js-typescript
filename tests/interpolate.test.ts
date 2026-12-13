@@ -644,3 +644,94 @@ describe('interpolate — plainNumbers prints a number as the legacy framework d
         expect(interpolate('{n} of {total} done', { n: 1500, total: 20000 }, 'en')).toBe('1,500 of 20,000 done');
     });
 });
+
+describe('interpolate — a string a plural counts on is written as given', () => {
+    // The server can turn a flat `{n} downloads` into a plural in any language, English
+    // included, after the app shipped, and a string passes through untouched. An app that
+    // passed the short text '300.4M' rendered "NaN downloads" (maiServer, 2026-12-12).
+    const downloads = '{n, plural, one {# download} other {# downloads}}';
+
+    it('takes the other form for text with no number in it, and writes the text', () => {
+        expect(interpolate(downloads, { n: '300.4M' }, 'en')).toBe('300.4M downloads');
+        expect(interpolate('{n, plural, one {# descarga} other {# descargas}}', { n: '2k' }, 'es')).toBe('2k descargas');
+        expect(interpolate('{n, plural, one {# товар} few {# товара} many {# товаров} other {# товара}}', { n: '1,2 тыс.' }, 'ru')).toBe('1,2 тыс. товара');
+    });
+
+    it('treats an empty or blank string as text, never as zero', () => {
+        expect(interpolate(downloads, { n: '' }, 'en')).toBe(' downloads');
+        expect(interpolate('{n, plural, =0 {none} other {# downloads}}', { n: ' ' }, 'en')).toBe('  downloads');
+    });
+
+    it('selects on the number a numeric string reads as, and writes the string ungrouped', () => {
+        expect(interpolate(downloads, { n: '1' }, 'en')).toBe('1 download');
+        expect(interpolate(downloads, { n: '1234' }, 'en')).toBe('1234 downloads');
+        expect(interpolate('{n, plural, =0 {none} other {# downloads}}', { n: '0' }, 'en')).toBe('none');
+        // Control: a number still selects and formats for the locale.
+        expect(interpolate(downloads, { n: 1 }, 'en')).toBe('1 download');
+        expect(interpolate(downloads, { n: 1234 }, 'en')).toBe('1,234 downloads');
+    });
+
+    it('keeps the computed # of a plural with an offset', () => {
+        const others = '{n, plural, offset:1 =1 {just you} other {you and # others}}';
+        expect(interpolate(others, { n: '3' }, 'en')).toBe('you and 2 others');
+        expect(interpolate(others, { n: 'many' }, 'en')).toBe('you and many others');
+    });
+
+    it('writes a boolean as true or false in the other form', () => {
+        expect(interpolate(downloads, { n: true }, 'en')).toBe('true downloads');
+    });
+
+    it('leaves a nested plural its own #', () => {
+        const nested = '{n, plural, one {# mod, {m, plural, one {# file} other {# files}}} other {# mods, {m, plural, one {# file} other {# files}}}}';
+        expect(interpolate(nested, { n: '5k', m: 3 }, 'en')).toBe('5k mods, 3 files');
+        expect(interpolate(nested, { n: 2, m: '1.2k' }, 'en')).toBe('2 mods, 1.2k files');
+    });
+
+    it('writes text given to {n, number} as given; a numeric string still formats there', () => {
+        expect(interpolate('{n, number} downloads', { n: '2k' }, 'en')).toBe('2k downloads');
+        expect(interpolate('{n, number} downloads', { n: '2000' }, 'en')).toBe('2,000 downloads');
+    });
+
+    it('does the same with plainNumbers and when an argument is missing beside it', () => {
+        expect(interpolate(downloads, { n: '5k' }, 'en', { plainNumbers: true })).toBe('5k downloads');
+        expect(interpolate('{who} has {n, plural, one {# download} other {# downloads}}', { n: '5k' }, 'en', { onDefaulted: () => {} })).toBe(
+            '{who} has 5k downloads'
+        );
+    });
+
+    describe('debug notice', () => {
+        function captureWarnings(run: () => void): string[] {
+            const seen: string[] = [];
+            const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+                seen.push(args.map(String).join(' '));
+            });
+            try {
+                run();
+            } finally {
+                spy.mockRestore();
+            }
+            return seen;
+        }
+        afterEach(() => {
+            logger.debugEnabled = false;
+        });
+        const tpl = (tag: string) => `{n, plural, one {# subscriber ${tag}} other {# subscribers ${tag}}}`;
+
+        it('tells a developer to pass a count as a number, once per template', () => {
+            logger.debugEnabled = true;
+            const warnings = captureWarnings(() => {
+                for (let i = 0; i < 3; i++) interpolate(tpl('a'), { n: '12k' }, 'en');
+            });
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toContain('"n"');
+            expect(warnings[0]).toContain('as a number');
+        });
+
+        it('says nothing in production, nor for a number or a numeric string', () => {
+            expect(captureWarnings(() => interpolate(tpl('b'), { n: '12k' }, 'en'))).toHaveLength(0);
+            logger.debugEnabled = true;
+            expect(captureWarnings(() => interpolate(tpl('c'), { n: 12000 }, 'en'))).toHaveLength(0);
+            expect(captureWarnings(() => interpolate(tpl('d'), { n: '12000' }, 'en'))).toHaveLength(0);
+        });
+    });
+});

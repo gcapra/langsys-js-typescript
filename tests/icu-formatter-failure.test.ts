@@ -195,3 +195,15 @@ describe('branch selection without the formatter', () => {
         }
     });
 });
+
+describe('the SDK\'s own rendering writes a string a plural counts on as given', () => {
+    it('text takes other with the text in #; a numeric string selects and is written as given; control: missing shows the name', () => {
+        failure.force = true;
+        const quiet = { onFormatterFailure: () => {} };
+        const template = fresh('{n, plural, one {# download} other {# downloads}}');
+        expect(interpolate(template, { n: '300.4M' }, 'en', quiet)).toMatch(/^300\.4M downloads /);
+        expect(interpolate(template, { n: '1' }, 'en', quiet)).toMatch(/^1 download /);
+        expect(interpolate(template, { n: '1234' }, 'en', quiet)).toMatch(/^1234 downloads /);
+        expect(interpolate(template, {}, 'en', { ...quiet, onDefaulted: () => {} })).toMatch(/^\{n\} downloads /);
+    });
+});

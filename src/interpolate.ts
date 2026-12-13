@@ -207,7 +207,14 @@ export function interpolate(
         let formatterError: unknown;
         if (!hasNullParam) {
             try {
-                const parsed = message(template);
+                let parsed = message(template);
+                const parsedAst = (parsed as unknown as { ast?: unknown }).ast;
+                if (Array.isArray(parsedAst)) {
+                    const uncounted: string[] = [];
+                    const counted = withStringCounts(parsedAst as IcuNode[], params, uncounted);
+                    noteUncounted(template, resolved, uncounted);
+                    if (counted !== parsedAst) parsed = message(counted);
+                }
                 return formatIcu(plain ? parsed : numbersFormatted(parsed, params, resolved), params, resolved);
             } catch (error) {
                 formatterError = error;
@@ -236,7 +243,10 @@ export function interpolate(
         }
         if (defaulted.length || formatterError === undefined) {
             try {
-                return formatIcu(message(withNumberArgs(recovered, params)), params, resolved);
+                const uncounted: string[] = [];
+                const counted = withStringCounts(recovered, params, uncounted);
+                noteUncounted(template, resolved, uncounted);
+                return formatIcu(message(withNumberArgs(counted, params)), params, resolved);
             } catch (error) {
                 formatterError = error;
             }
@@ -536,11 +546,14 @@ function renderWithoutFormatter(
             }
             case ICU_PLURAL: {
                 const options = node.options ?? {};
-                const count = supplied ? Number(value) : NaN;
+                const given = supplied ? asGivenString(value) : undefined;
+                const count = !supplied || (given !== undefined && !isNumericString(given)) ? NaN : Number(value);
                 if (Number.isNaN(count)) {
                     const other = options.other;
-                    // `#` has no count to render, so show the argument name instead.
-                    out += other ? renderWithoutFormatter(other.value, params, locale, `{${name}}`, selected, plain) : `{${name}}`;
+                    // A string with no number in it is written as given (`withStringCounts`);
+                    // with no value, `#` has no count to render, so show the argument name.
+                    const shown = given ?? `{${name}}`;
+                    out += other ? renderWithoutFormatter(other.value, params, locale, shown, selected, plain) : `{${name}}`;
                     break;
                 }
                 const adjusted = count - (node.offset ?? 0);
@@ -553,7 +566,9 @@ function renderWithoutFormatter(
                     }
                 }
                 branch = branch ?? options.other;
-                out += branch ? renderWithoutFormatter(branch.value, params, locale, adjusted, selected, plain) : `{${name}}`;
+                // A numeric string is written as given, as the formatter path writes it, unless an offset computes `#`.
+                const pound = given !== undefined && !node.offset ? given : adjusted;
+                out += branch ? renderWithoutFormatter(branch.value, params, locale, pound, selected, plain) : `{${name}}`;
                 break;
             }
             default:
@@ -615,6 +630,113 @@ function withNumberArgs(nodes: IcuNode[], params: Record<string, unknown>, selec
         return node;
     });
     return changed ? out : nodes;
+}
+
+/**
+ * The message with every string a plural counts on, or a `{n, number}` formats, written as
+ * given. The server can turn a flat `{n} downloads` into a plural in any language, English
+ * included, after the app shipped, and an app that passes `'300.4M'` there was told a string
+ * passes through untouched. The formatter would read it as `NaN`: select `other` and print
+ * "NaN downloads". So:
+ *
+ *  - a plural whose value is a string with no number in it (`'300.4M'`, `''`) becomes its
+ *    `other` branch, with `#` written as the string;
+ *  - a plural whose value is a numeric string (`'1'`, `'1234'`) keeps CLDR selection on the
+ *    number it reads as, and `#` is written as the string, ungrouped, unless the plural has an
+ *    offset, where `#` is a computed number;
+ *  - a `{n, number}` given a string with no number in it writes the string.
+ *
+ * A boolean goes in as `true` or `false` (`formatIcu`), so it is treated as that string. A
+ * nested plural's `#` is its own and is left to it. The names of the plurals sent to `other`
+ * are pushed to `uncounted`.
+ */
+function withStringCounts(nodes: IcuNode[], params: Record<string, unknown>, uncounted: string[] = []): IcuNode[] {
+    let changed = false;
+    const out: IcuNode[] = [];
+    for (const node of nodes) {
+        const name = node.value;
+        const given = name !== undefined && params && name in params ? asGivenString(params[name]) : undefined;
+
+        if (node.type === ICU_PLURAL && node.options && given !== undefined) {
+            const other = node.options.other;
+            if (!isNumericString(given) && other) {
+                changed = true;
+                uncounted.push(name!);
+                out.push(...withStringCounts(poundWritten(other.value, given), params, uncounted));
+                continue;
+            }
+            const options: Record<string, { value: IcuNode[] }> = {};
+            for (const [key, branch] of Object.entries(node.options)) {
+                const value = node.offset ? branch.value : poundWritten(branch.value, given);
+                options[key] = { ...branch, value: withStringCounts(value, params, uncounted) };
+            }
+            changed = true;
+            out.push({ ...node, options });
+            continue;
+        }
+        if (node.type === ICU_NUMBER && given !== undefined && !isNumericString(given)) {
+            changed = true;
+            out.push({ type: ICU_ARGUMENT, value: name });
+            continue;
+        }
+        if (node.type === ICU_TAG && node.children) {
+            const children = withStringCounts(node.children, params, uncounted);
+            if (children !== node.children) changed = true;
+            out.push(children === node.children ? node : { ...node, children });
+            continue;
+        }
+        if ((node.type === ICU_SELECT || node.type === ICU_PLURAL) && node.options) {
+            let branchChanged = false;
+            const options: Record<string, { value: IcuNode[] }> = {};
+            for (const [key, branch] of Object.entries(node.options)) {
+                const value = withStringCounts(branch.value, params, uncounted);
+                if (value !== branch.value) branchChanged = true;
+                options[key] = { ...branch, value };
+            }
+            if (branchChanged) changed = true;
+            out.push(branchChanged ? { ...node, options } : node);
+            continue;
+        }
+        out.push(node);
+    }
+    return changed ? out : nodes;
+}
+
+/** `nodes` with this plural's `#` written as `text`. The parser reads `#` inside a nested select or plural as that construct's own. */
+function poundWritten(nodes: IcuNode[], text: string): IcuNode[] {
+    return nodes.map((node) => {
+        if (node.type === ICU_POUND) return { type: ICU_LITERAL, value: text };
+        if (node.type === ICU_TAG && node.children) return { ...node, children: poundWritten(node.children, text) };
+        return node;
+    });
+}
+
+/** A string value, or a boolean as the string it is written as; `undefined` for anything else. */
+function asGivenString(value: unknown): string | undefined {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'boolean') return String(value);
+    return undefined;
+}
+
+/** Whether a string reads as a finite number: `'1'`, `'1.0'`, `'1234'`, never `''` or `'300.4M'`. */
+function isNumericString(value: string): boolean {
+    return value.trim() !== '' && Number.isFinite(Number(value));
+}
+
+/** Templates whose uncountable plural value has been reported, keyed by template+locale. */
+const notifiedUncounted = new Set<string>();
+
+function noteUncounted(template: string, locale: string, names: string[]): void {
+    if (!names.length || !logger.debugEnabled) return;
+    const key = `${locale}\0${template}`;
+    if (notifiedUncounted.has(key)) return;
+    notifiedUncounted.add(key);
+    const unique = [...new Set(names)];
+    logger.warn(
+        `The '${locale}' translation of ${JSON.stringify(template)} counts ${unique.map((n) => `"${n}"`).join(', ')}, ` +
+            `and the value passed is text with no number in it, so its "other" form was used and the text written as given. ` +
+            `Langsys can make a plural of any phrase with a placeholder, in any language, so pass a count as a number.`
+    );
 }
 
 /** Every name a `select` in these nodes selects on, at any depth. */

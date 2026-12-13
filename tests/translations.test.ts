@@ -108,6 +108,20 @@ describe('Translations.t — ICU rendering through interpolate', () => {
         expect(t('Based on {n} reviews', 'ProductCard', { n: 5 })).toBe('Based on 5 reviews');
     });
 
+    it('writes a string the plural counts on as given, when Langsys made a plural of a flat phrase', () => {
+        sTranslations.set({
+            Mods: {
+                __category__: 'Mods',
+                __symbol__: 'Mods',
+                '{n} downloads': '{n, plural, one {# download} other {# downloads}}',
+            },
+            __uncategorized__: { __category__: '__uncategorized__', __symbol__: '__uncategorized__' },
+        });
+        const t = newTranslations().t;
+        expect(t('{n} downloads', 'Mods', { n: '300.4M' })).toBe('300.4M downloads');
+        expect(t('{n} downloads', 'Mods', { n: 1 })).toBe('1 download');
+    });
+
     it('renders flat translations through simple interpolation', () => {
         sTranslations.set({
             Greetings: {
