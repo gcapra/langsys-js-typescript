@@ -35,6 +35,7 @@ Param values are `string | number | Date | boolean`.
 - **Numbers** format with `Intl.NumberFormat` in the catalog's locale: `1234.5` is `1.234,5` in `de-de`.
 - **Dates** format with `Intl.DateTimeFormat`, medium style: `14.03.2026` in `de-de`.
 - **Strings** pass through untouched. Pass an id or a code as a string to keep it free of grouping separators.
+- **A count goes in as a number.** Langsys can make a plural of any phrase with a placeholder, in any language, so `{n} downloads` may come back with forms that select on `n`. A string there is still written as given: text with no number in it, such as `'300.4M'`, takes the language's general plural form, and a numeric string selects on the number it reads as. The noun is then only right by luck (`'1k'` reads as text, so English writes `1k downloads`, but a language whose forms depend on the last digit has no number to go on), and in debug mode the core says so once per phrase.
 
 Formatting uses the catalog's locale, not the host's, so a server and a browser render the same text. A placeholder with no param stays visible as `{name}` rather than going blank.
 
